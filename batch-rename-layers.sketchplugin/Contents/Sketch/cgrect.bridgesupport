@@ -1,0 +1,13 @@
+<?xml version='1.0'?>
+<!DOCTYPE signatures SYSTEM "file://localhost/System/Library/DTDs/BridgeSupport.dtd">
+<signatures version='1.0'>
+  <struct name='CGPoint' type='{CGPoint="x"d"y"d}' type64='{CGPoint="x"d"y"d}'/>
+  <struct name='CGSize' type='{CGSize="width"d"height"d}' type64='{CGSize="width"d"height"d}'/>
+  <struct name='CGRect' type='{CGRect="origin"{CGPoint}"size"{CGSize}}' type64='{CGRect="origin"{CGPoint}"size"{CGSize}}'/>
+  <struct name='NSPoint' type='{_NSPoint="x"d"y"d}' type64='{_NSPoint="x"d"y"d}'/>
+  <struct name='NSSize' type='{_NSSize="width"d"height"d}' type64='{_NSSize="width"d"height"d}'/>
+  <struct name='NSRect' type='{_NSRect="origin"{_NSPoint}"size"{_NSSize}}' type64='{_NSRect="origin"{_NSPoint}"size"{_NSSize}}'/>
+  <struct name='_NSPoint' type='{_NSPoint="x"d"y"d}' type64='{_NSPoint="x"d"y"d}'/>
+  <struct name='_NSSize' type='{_NSSize="width"d"height"d}' type64='{_NSSize="width"d"height"d}'/>
+  <struct name='_NSRect' type='{_NSRect="origin"{_NSPoint}"size"{_NSSize}}' type64='{_NSRect="origin"{_NSPoint}"size"{_NSSize}}'/>
+</signatures>

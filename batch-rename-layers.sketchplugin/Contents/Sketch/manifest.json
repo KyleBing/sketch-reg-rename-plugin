@@ -1,0 +1,25 @@
+{
+  "name": "批量重命名图层",
+  "description": "用正则表达式批量修改图层名称，可选仅根图层或包含子图层。",
+  "author": "Kyle",
+  "version": "1.0.0",
+  "identifier": "cn.kylebing.sketch.batch-rename-layers",
+  "compatibleVersion": 53,
+  "bundleVersion": 1,
+  "commands": [
+    {
+      "name": "批量重命名图层…",
+      "identifier": "batch-rename-layers",
+      "shortcut": "ctrl opt r",
+      "script": "rename.js",
+      "handler": "onRun"
+    }
+  ],
+  "menu": {
+    "title": "批量重命名图层",
+    "items": [
+      "batch-rename-layers"
+    ]
+  },
+  "disableCocoaScriptPreprocessor": true
+}
