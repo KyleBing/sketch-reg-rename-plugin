@@ -1,12 +1,13 @@
-// 用正则批量修改图层名称。范围可以是根图层，或连同子图层。
+// 用正则批量修改图层名称。可以只改本页、整个文档或某一个页面，也可以只改根图层或连同子图层。
 // 原名和替换结果直接列在面板右侧的表格里。
 // 菜单：插件 → 批量重命名图层 → 批量重命名图层…
 // 快捷键：control option R
 
 var PREFS_KEY = 'cn.kylebing.batch-rename-layers.prefs'
-var BUTTON_APPLY = 1000
 var BUTTON_SWITCH = 3
 var STATE_ON = 1
+// 面板不走模态循环。模态期间脚本收不到按键，右侧表格就停在打开时的内容。
+var activeRenameSession = null
 // CocoaScript 认的是带字段名的结构，不是运行时那种 {CGPoint=dd}。
 var RECT_TYPES = {
   CGPoint: '{CGPoint="x"d"y"d}',
@@ -52,51 +53,52 @@ function renameLayers(context) {
     return
   }
 
-  var prefs = loadPrefs()
-  while (true) {
-    var input = showDialog(document, prefs)
-    if (!input) return
+  presentPanel(context, document, loadPrefs())
+}
 
-    prefs = {
-      pattern: input.pattern,
-      replacement: input.replacement,
-      ignoreCase: input.ignoreCase,
-      includeChildren: input.includeChildren
-    }
-    savePrefs(prefs)
-
-    if (!input.pattern) {
-      ui().alert('批量重命名图层', '请输入正则表达式。')
-      continue
-    }
-
-    var regex
-    try {
-      regex = compileRegex(input.pattern, input.ignoreCase)
-    } catch (error) {
-      var reason = error && error.message ? String(error.message) : String(error)
-      ui().alert('正则无效', reason)
-      continue
-    }
-
-    var roots = rootsFor(document)
-    var targets = collectTargets(roots, input.includeChildren)
-    var changes = planRenames(targets, regex, input.replacement)
-    var scopeText = describeScope(input.includeChildren, roots.length, targets.length)
-
-    if (!changes.length) {
-      ui().alert('没有匹配', scopeText + '\n\n没有图层名称匹配该正则。')
-      continue
-    }
-
-    var failed = applyRenames(context, changes)
-    var done = changes.length - failed
-    if (failed > 0) {
-      ui().message('已修改 ' + done + ' 个图层，' + failed + ' 个未能修改')
-    } else {
-      ui().message('已修改 ' + done + ' 个图层')
-    }
+// 点替换后才写回图层。正则无效或没有匹配时面板留着。
+function commitRename(session) {
+  var form = readForm(session.input)
+  savePrefs({
+    pattern: form.pattern,
+    replacement: form.replacement,
+    ignoreCase: form.ignoreCase,
+    includeChildren: form.includeChildren,
+    pageScope: form.pageScope,
+    pageId: form.pageId
+  })
+  if (!form.pattern) {
+    ui().alert('批量重命名图层', '请输入正则表达式。')
     return
+  }
+  var regex
+  try {
+    regex = compileRegex(form.pattern, form.ignoreCase)
+  } catch (error) {
+    var reason = error && error.message ? String(error.message) : String(error)
+    ui().alert('正则无效', reason)
+    return
+  }
+  var roots = rootsFor(session.document, form)
+  var targets = collectTargets(roots, form.includeChildren)
+  var changes = planRenames(targets, regex, form.replacement)
+  var scopeText = describeScope(form, roots.length, targets.length)
+  var edits = editsOnly(changes)
+  if (!changes.length) {
+    ui().alert('没有匹配', scopeText + '\n\n没有图层名称匹配该正则。')
+    return
+  }
+  if (!edits.length) {
+    ui().alert('名称不会变化', scopeText + '\n\n正则匹配到了 ' + changes.length + ' 个图层，但替换后的名称和原来一样。')
+    return
+  }
+  var failed = applyRenames(session.context, edits)
+  var done = edits.length - failed
+  closeRenamePanel()
+  if (failed > 0) {
+    ui().message('已修改 ' + done + ' 个图层，' + failed + ' 个未能修改')
+  } else {
+    ui().message('已修改 ' + done + ' 个图层')
   }
 }
 
@@ -119,6 +121,10 @@ function loadPrefs() {
   }
   prefs.ignoreCase = !!stored.ignoreCase
   prefs.includeChildren = !!stored.includeChildren
+  if (stored.pageScope === 'current' || stored.pageScope === 'document' || stored.pageScope === 'page') {
+    prefs.pageScope = stored.pageScope
+  }
+  if (typeof stored.pageId === 'string' || stored.pageId) prefs.pageId = jsString(stored.pageId)
   return prefs
 }
 
@@ -129,7 +135,9 @@ function savePrefs(prefs) {
     pattern: prefs.pattern,
     replacement: prefs.replacement,
     ignoreCase: !!prefs.ignoreCase,
-    includeChildren: !!prefs.includeChildren
+    includeChildren: !!prefs.includeChildren,
+    pageScope: prefs.pageScope || 'current',
+    pageId: prefs.pageId || ''
   })
 }
 
@@ -139,31 +147,48 @@ function defaultPrefs() {
     pattern: '',
     replacement: '',
     ignoreCase: false,
-    includeChildren: false
+    includeChildren: false,
+    pageScope: 'current',
+    pageId: ''
   }
 }
 
-// 左侧填正则，右侧直接列出匹配和替换结果。取消时返回 null。
-function showDialog(document, prefs) {
-  var alert = NSAlert.alloc().init()
-  alert.setMessageText('批量重命名图层')
-  alert.setInformativeText(
-    selectionHint(document) +
-      '\n右侧表格左边是原名，右边是替换后的名称。捕获组用 $1、$2，字面量 $ 写成 $$。不要加两端的斜杠。'
-  )
-  alert.addButtonWithTitle('替换')
-  alert.addButtonWithTitle('取消')
+// 非模态面板。runModal 会卡住脚本，按键进不来，右侧表格就不会变。
+function presentPanel(context, document, prefs) {
+  closeRenamePanel()
+  var coscript = currentCoscript()
+  if (coscript && coscript.setShouldKeepAround) coscript.setShouldKeepAround(true)
 
-  var formWidth = 320
-  var listWidth = 340
-  var height = 248
-  var width = formWidth + 16 + listWidth
-  var view = NSView.alloc().initWithFrame(NSMakeRect(0, 0, width, height))
-  var patternField = makeField(prefs.pattern, NSMakeRect(64, 210, formWidth - 64, 24))
-  var replaceField = makeField(prefs.replacement, NSMakeRect(64, 170, formWidth - 64, 24))
-  var ignoreCase = makeCheckbox('忽略大小写', NSMakeRect(0, 128, formWidth, 24), prefs.ignoreCase)
-  var scope = NSPopUpButton.alloc().initWithFrame(NSMakeRect(64, 90, formWidth - 64, 26))
-  var resultList = makeResultTable(formWidth + 16, 0, listWidth, height)
+  var formWidth = 300
+  var listWidth = 460
+  var formHeight = 288
+  var pad = 16
+  var infoHeight = 56
+  var buttonHeight = 28
+  var width = pad + formWidth + 16 + listWidth + pad
+  var height = pad + buttonHeight + 12 + formHeight + 8 + infoHeight + pad
+  var formY = pad + buttonHeight + 12
+  var infoY = formY + formHeight + 8
+
+  var panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer(
+    NSMakeRect(0, 0, width, height),
+    1 | 2,
+    2,
+    false
+  )
+  panel.setTitle('批量重命名图层')
+  // 浮在文档上面，点画布时也不要自动藏起来。
+  try { panel.setLevel(3) } catch (error) {}
+  try { panel.setHidesOnDeactivate(false) } catch (error) {}
+  panel.setReleasedWhenClosed(false)
+
+  var patternField = makeField(prefs.pattern, NSMakeRect(64, 250, formWidth - 64, 24))
+  var replaceField = makeField(prefs.replacement, NSMakeRect(64, 210, formWidth - 64, 24))
+  var ignoreCase = makeCheckbox('忽略大小写', NSMakeRect(0, 168, formWidth, 24), prefs.ignoreCase)
+  var scope = NSPopUpButton.alloc().initWithFrame(NSMakeRect(64, 130, formWidth - 64, 26))
+  var pageMenu = NSPopUpButton.alloc().initWithFrame(NSMakeRect(64, 90, formWidth - 64, 26))
+  var resultList = makeResultTable(0, 0, listWidth, formHeight)
+  var form = NSView.alloc().initWithFrame(NSMakeRect(pad, formY, formWidth, formHeight))
 
   patternField.setPlaceholderString('Rectangle (\\d+)')
   replaceField.setPlaceholderString('矩形 $1')
@@ -171,39 +196,73 @@ function showDialog(document, prefs) {
   scope.addItemWithTitle('仅根图层')
   scope.addItemWithTitle('包含子图层')
   scope.selectItemAtIndex(prefs.includeChildren ? 1 : 0)
+  pageMenu.setFont(NSFont.systemFontOfSize(13))
+  var pageIds = fillPageMenu(pageMenu, document, prefs)
 
-  view.addSubview(makeLabel('正则', NSMakeRect(0, 213, 56, 18)))
-  view.addSubview(patternField)
-  view.addSubview(makeLabel('替换为', NSMakeRect(0, 173, 56, 18)))
-  view.addSubview(replaceField)
-  view.addSubview(ignoreCase)
-  view.addSubview(makeLabel('范围', NSMakeRect(0, 94, 56, 18)))
-  view.addSubview(scope)
-  view.addSubview(makeHelp(
+  form.addSubview(makeLabel('正则', NSMakeRect(0, 253, 56, 18)))
+  form.addSubview(patternField)
+  form.addSubview(makeLabel('替换为', NSMakeRect(0, 213, 56, 18)))
+  form.addSubview(replaceField)
+  form.addSubview(ignoreCase)
+  form.addSubview(makeLabel('范围', NSMakeRect(0, 134, 56, 18)))
+  form.addSubview(scope)
+  form.addSubview(makeLabel('页面', NSMakeRect(0, 94, 56, 18)))
+  form.addSubview(pageMenu)
+  form.addSubview(makeHelp(
     '包含子图层会改内部所有图层，组件实例只改实例名。',
     NSMakeRect(0, 8, formWidth, 68)
   ))
-  view.addSubview(resultList.view)
-  alert.setAccessoryView(view)
+  var content = panel.contentView()
+  var info = makeHelp(
+    selectionHint(document) +
+      '\n右侧表格左边是原名，右边是替换后的名称。捕获组用 $1、$2，字面量 $ 写成 $$。不要加两端的斜杠。',
+    NSMakeRect(pad, infoY, width - pad * 2, infoHeight)
+  )
+  info.setAlignment(0)
+  resultList.view.setFrame(NSMakeRect(pad + formWidth + 16, formY, listWidth, formHeight))
+  var cancelButton = makePushButton('取消', NSMakeRect(width - pad - 176, pad, 80, buttonHeight))
+  var applyButton = makePushButton('替换', NSMakeRect(width - pad - 88, pad, 80, buttonHeight))
+  try { applyButton.setKeyEquivalent('\r') } catch (error) {}
+  content.addSubview(info)
+  content.addSubview(form)
+  content.addSubview(resultList.view)
+  content.addSubview(cancelButton)
+  content.addSubview(applyButton)
 
   var input = {
     patternField: patternField,
     replaceField: replaceField,
     ignoreCase: ignoreCase,
-    scope: scope
+    scope: scope,
+    pageMenu: pageMenu,
+    pageIds: pageIds,
+    // 正在键入、还没结束编辑时，stringValue 仍是旧文字，这里记下最新内容。
+    live: { pattern: null, replacement: null }
   }
   var lastKey = null
   var refreshList = function () {
     var form = readForm(input)
-    var key = form.pattern + '\n' + form.replacement + '\n' + (form.ignoreCase ? 1 : 0) + '\n' + (form.includeChildren ? 1 : 0)
+    var key = form.pattern + '\n' + form.replacement + '\n' + (form.ignoreCase ? 1 : 0) + '\n' + (form.includeChildren ? 1 : 0) + '\n' + form.pageScope + '\n' + form.pageId
     if (key === lastKey) return
     lastKey = key
     showMatches(resultList, document, form)
   }
   refreshList()
-  // 窗口真正弹出后滚动位置才会生效，所以第一次计时再把表头滚回顶部。
+  // 正则和替换为每次按键都刷新。计时器读字段编辑器里的最新文字，避免 stringValue 还是旧的。
+  var liveTarget = bindLiveRefresh(input, refreshList)
+  var session = {
+    context: context,
+    document: document,
+    panel: panel,
+    input: input,
+    timer: null,
+    liveTarget: liveTarget,
+    coscript: coscript,
+    closing: false
+  }
   var pinned = false
-  var timer = startListTimer(function () {
+  // 用 CocoaScript 的一次性间隔。NSTimer 打不进脚本，模态时更不会触发。
+  session.timer = startListTimer(coscript, function () {
     try {
       refreshList()
       if (!pinned && resultList.pinTop) {
@@ -211,70 +270,308 @@ function showDialog(document, prefs) {
         pinned = true
       }
     } catch (error) {}
+  }, function () { return session.closing })
+  activeRenameSession = session
+  bindPanelActions(session, applyButton, cancelButton)
+  panel.center()
+  panel.makeKeyAndOrderFront(null)
+  try { NSApp.activateIgnoringOtherApps(true) } catch (error) {}
+  try { panel.makeFirstResponder(patternField) } catch (error) {}
+}
+
+// 关掉面板并放开脚本，避免插件一直占着 Sketch。
+function closeRenamePanel() {
+  var session = activeRenameSession
+  if (!session || session.closing) return
+  session.closing = true
+  if (session.timer && session.timer.invalidate) session.timer.invalidate()
+  if (session.liveTarget) {
+    try { NSNotificationCenter.defaultCenter().removeObserver(session.liveTarget) } catch (error) {}
+  }
+  if (session.panelTarget) {
+    try { NSNotificationCenter.defaultCenter().removeObserver(session.panelTarget) } catch (error) {}
+  }
+  try { session.panel.close() } catch (error) {}
+  if (session.coscript && session.coscript.setShouldKeepAround) {
+    try { session.coscript.setShouldKeepAround(false) } catch (error) {}
+  }
+  if (activeRenameSession === session) activeRenameSession = null
+}
+
+// 替换、取消和点窗口关闭按钮都走这里。
+function bindPanelActions(session, applyButton, cancelButton) {
+  var className = 'BatchRenamePanel' + String(NSUUID.UUID().UUIDString()).split('-').join('')
+  var description = MOClassDescription.allocateDescriptionForClassWithName_superclass(className, NSObject)
+  description.addInstanceMethodWithSelector_function(NSSelectorFromString('apply:'), function () {
+    try { commitRename(session) } catch (error) {
+      ui().alert('批量重命名图层', error && error.message ? String(error.message) : String(error))
+    }
   })
+  description.addInstanceMethodWithSelector_function(NSSelectorFromString('cancel:'), function () {
+    closeRenamePanel()
+  })
+  description.addInstanceMethodWithSelector_function(NSSelectorFromString('windowWillClose:'), function () {
+    closeRenamePanel()
+  })
+  var klass = description.registerClass()
+  var target = klass.alloc().init()
+  session.panelTarget = target
+  applyButton.setTarget(target)
+  applyButton.setAction(NSSelectorFromString('apply:'))
+  cancelButton.setTarget(target)
+  cancelButton.setAction(NSSelectorFromString('cancel:'))
+  try {
+    NSNotificationCenter.defaultCenter().addObserver_selector_name_object(
+      target,
+      NSSelectorFromString('windowWillClose:'),
+      'NSWindowWillCloseNotification',
+      session.panel
+    )
+  } catch (error) {}
+}
 
-  var window = alert.window()
-  if (window && window.setInitialFirstResponder) {
-    window.setInitialFirstResponder(patternField)
-  }
-
-  var response = readInt(alert.runModal())
-  if (timer && timer.invalidate) timer.invalidate()
-  if (response !== BUTTON_APPLY) return null
-
-  var form = readForm(input)
-  return {
-    pattern: form.pattern,
-    replacement: form.replacement,
-    ignoreCase: form.ignoreCase,
-    includeChildren: form.includeChildren
-  }
+// CocoaScript 注入的 coscript；没有时再向 COScript 要当前这次运行。
+function currentCoscript() {
+  try {
+    if (typeof coscript !== 'undefined' && coscript && coscript.setShouldKeepAround) return coscript
+  } catch (error) {}
+  try {
+    if (typeof COScript !== 'undefined' && COScript.currentCOScript) return COScript.currentCOScript()
+  } catch (error) {}
+  return null
 }
 
 // 读出当前表单。正在输入时用字段编辑器里的文字，否则 stringValue 还是旧的。
 function readForm(input) {
+  var page = readPageChoice(input)
   return {
-    pattern: controlString(input.patternField),
-    replacement: controlString(input.replaceField),
-    ignoreCase: readInt(input.ignoreCase.state()) === STATE_ON,
-    includeChildren: readInt(input.scope.indexOfSelectedItem()) === 1
+    pattern: controlString(input.patternField, input.live, 'pattern'),
+    replacement: controlString(input.replaceField, input.live, 'replacement'),
+    ignoreCase: readInt(readMember(input.ignoreCase, 'state')) === STATE_ON,
+    includeChildren: readInt(readMember(input.scope, 'indexOfSelectedItem')) === 1,
+    pageScope: page.pageScope,
+    pageId: page.pageId,
+    pageName: page.pageName
   }
 }
 
-// 优先取正在编辑的内容。
-function controlString(control) {
-  try {
-    var editor = control.currentEditor()
-    if (editor && editor.string) return jsString(editor.string())
-  } catch (error) {}
-  return jsString(control.stringValue())
+// 页面菜单：0 本页，1 整个文档，后面是文档里的各个页面。
+function readPageChoice(input) {
+  var index = readInt(readMember(input.pageMenu, 'indexOfSelectedItem'))
+  if (index === 1) return { pageScope: 'document', pageId: '', pageName: '整个文档' }
+  var pageId = input.pageIds && input.pageIds[index] ? String(input.pageIds[index]) : ''
+  if (!pageId) return { pageScope: 'current', pageId: '', pageName: '本页' }
+  var title = ''
+  try { title = jsString(input.pageMenu.itemAtIndex(index).title()) } catch (error) {}
+  return { pageScope: 'page', pageId: pageId, pageName: title || '选定页面' }
 }
 
-// 模态对话框期间默认计时器不会触发，所以挂到 common modes。
-function startListTimer(refresh) {
+// 本页、整个文档，以及每一个页面。返回和菜单下标对齐的页面 id。
+function fillPageMenu(popup, document, prefs) {
+  popup.removeAllItems()
+  var ids = [null, null]
+  popup.addItemWithTitle('本页')
+  popup.addItemWithTitle('整个文档')
+  var menu = popup.menu()
   try {
-    var className = 'BatchRenameTicker' + String(NSUUID.UUID().UUIDString()).split('-').join('')
+    menu.addItem(NSMenuItem.separatorItem())
+  } catch (error) {
+    var divider = NSMenuItem.alloc().initWithTitle_action_keyEquivalent('—', null, '')
+    divider.setEnabled(false)
+    menu.addItem(divider)
+  }
+  ids.push(null)
+  var pages = toArray(document.pages)
+  var selectedIndex = prefs.pageScope === 'document' ? 1 : 0
+  var index
+  for (index = 0; index < pages.length; index++) {
+    var page = pages[index]
+    var id = page && page.id ? String(page.id) : ''
+    var title = page && page.name ? String(page.name) : '未命名页面'
+    popup.addItemWithTitle(title)
+    ids.push(id)
+    if (prefs.pageScope === 'page' && prefs.pageId && id === String(prefs.pageId)) selectedIndex = ids.length - 1
+  }
+  var count = readInt(readMember(popup, 'numberOfItems'))
+  if (selectedIndex < 0 || selectedIndex >= count) selectedIndex = 0
+  popup.selectItemAtIndex(selectedIndex)
+  return ids
+}
+
+// 优先取正在编辑的内容。live 是按键回调里记下的最新字符串。
+function controlString(control, live, slot) {
+  var editing = fieldEditorString(control)
+  if (editing != null) return editing
+  if (live && slot && live[slot] != null && controlIsEditing(control)) return live[slot]
+  return jsString(readMember(control, 'stringValue'))
+}
+
+// 正在键入时文字在字段编辑器里。没在编辑这个框时返回 null，改读 stringValue。
+function fieldEditorString(control) {
+  var editor = readMember(control, 'currentEditor')
+  if (editorBelongsTo(editor, control)) {
+    var text = editorString(editor)
+    if (text != null) return text
+  }
+  var window = readMember(control, 'window')
+  var first = readMember(window, 'firstResponder')
+  if (!editorBelongsTo(first, control)) return null
+  return editorString(first)
+}
+
+// 这个输入框是不是当前正在键入的那个。
+function controlIsEditing(control) {
+  if (editorBelongsTo(readMember(control, 'currentEditor'), control)) return true
+  var window = readMember(control, 'window')
+  return editorBelongsTo(readMember(window, 'firstResponder'), control)
+}
+
+// 字段编辑器的 delegate 才是正在编辑的输入框，避免把另一个框的文字读过来。
+function editorBelongsTo(editor, control) {
+  if (isMissing(editor) || isMissing(control)) return false
+  if (sameControl(editor, control)) return true
+  return sameControl(readMember(editor, 'delegate'), control)
+}
+
+// 编辑器的 string 有时是方法，有时桥接成已经取好的字符串。
+function editorString(editor) {
+  if (isMissing(editor)) return null
+  var text = readMember(editor, 'string')
+  if (!isMissing(text) && typeof text !== 'function') return jsString(text)
+  var storage = readMember(editor, 'textStorage')
+  text = readMember(storage, 'string')
+  if (!isMissing(text) && typeof text !== 'function') return jsString(text)
+  return null
+}
+
+// null、undefined，以及桥接里的空对象。
+function isMissing(value) {
+  if (value == null) return true
+  try {
+    var className = String(value.class())
+    if (className === 'MONil' || className === 'NSNull') return true
+  } catch (error) {}
+  return false
+}
+
+// 读对象成员。CocoaScript 里取出的方法没有 call，必须按对象.方法() 来调。
+function readMember(object, name) {
+  if (object == null) return null
+  try {
+    var value = object[name]
+    if (typeof value === 'function') return object[name]()
+    return value
+  } catch (error) {
+    return null
+  }
+}
+
+// 按键、勾选、切换范围时立刻刷新右侧表格。
+function bindLiveRefresh(input, refresh) {
+  try {
+    var className = 'BatchRenameLive' + String(NSUUID.UUID().UUIDString()).split('-').join('')
     var description = MOClassDescription.allocateDescriptionForClassWithName_superclass(className, NSObject)
     if (!description) return null
-    var added = description.addInstanceMethodWithSelector_function(
-      NSSelectorFromString('tick:'),
-      function () { refresh() }
-    )
-    if (!added) return null
+    var onEdit = function (notification) {
+      try { captureLiveText(input, notification) } catch (error) {}
+      try { refresh() } catch (error) {}
+    }
+    // 声明一个参数，桥接才会把通知对象传进来。
+    if (!description.addInstanceMethodWithSelector_function(NSSelectorFromString('controlTextDidChange:'), onEdit)) {
+      return null
+    }
+    var onChange = function () {
+      try { refresh() } catch (error) {}
+    }
+    if (!description.addInstanceMethodWithSelector_function(NSSelectorFromString('changed:'), onChange)) return null
     var klass = description.registerClass()
     if (!klass) return null
     var target = klass.alloc().init()
-    var timer = NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats(
-      0.25,
-      target,
-      NSSelectorFromString('tick:'),
-      null,
-      true
-    )
-    NSRunLoop.currentRunLoop().addTimer_forMode(timer, 'NSRunLoopCommonModes')
-    return timer
+    input.patternField.setDelegate(target)
+    input.replaceField.setDelegate(target)
+    observeTextChange(target, input.patternField)
+    observeTextChange(target, input.replaceField)
+    input.ignoreCase.setTarget(target)
+    input.ignoreCase.setAction(NSSelectorFromString('changed:'))
+    input.scope.setTarget(target)
+    input.scope.setAction(NSSelectorFromString('changed:'))
+    input.pageMenu.setTarget(target)
+    input.pageMenu.setAction(NSSelectorFromString('changed:'))
+    return target
   } catch (error) {
     return null
+  }
+}
+
+// 正则和替换为都监听文字变化，不依赖是不是字段代理。
+function observeTextChange(target, control) {
+  var center = NSNotificationCenter.defaultCenter()
+  var selector = NSSelectorFromString('controlTextDidChange:')
+  var name = 'NSControlTextDidChangeNotification'
+  try {
+    center.addObserver_selector_name_object(target, selector, name, control)
+    return
+  } catch (error) {}
+  try {
+    center.addObserver_selector_name_object_(target, selector, name, control)
+  } catch (error) {}
+}
+
+// 从文本变化通知里取出正在编辑的控件和最新字符串。
+function captureLiveText(input, notification) {
+  if (!notification) return
+  var control = readMember(notification, 'object')
+  var text = notificationEditorString(notification)
+  if (text == null || !control) return
+  if (sameControl(control, input.patternField)) input.live.pattern = text
+  else if (sameControl(control, input.replaceField)) input.live.replacement = text
+}
+
+// 通知的 userInfo 里带着字段编辑器。
+function notificationEditorString(notification) {
+  var info = readMember(notification, 'userInfo')
+  if (info && info.objectForKey) {
+    try {
+      var text = editorString(info.objectForKey('NSFieldEditor'))
+      if (text != null) return text
+    } catch (error) {}
+  }
+  return fieldEditorString(readMember(notification, 'object'))
+}
+
+// 桥接每次可能包出不同的 JavaScript 对象，用指针相等判断是不是同一个控件。
+function sameControl(a, b) {
+  if (!a || !b) return false
+  if (a === b) return true
+  try {
+    if (a.isEqual && a.isEqual(b)) return true
+  } catch (error) {}
+  return false
+}
+
+// 每 0.12 秒读一次两个输入框。关掉面板后不再预约下一次。
+function startListTimer(coscript, refresh, isClosed) {
+  if (!coscript || !coscript.scheduleWithInterval_jsFunction) return null
+  var pending = null
+  var arm = function () {
+    if (isClosed()) return
+    try {
+      pending = coscript.scheduleWithInterval_jsFunction(0.12, function (handle) {
+        if (isClosed()) {
+          try { if (handle && handle.cancel) handle.cancel() } catch (error) {}
+          return
+        }
+        try { refresh() } catch (error) {}
+        if (!isClosed()) arm()
+      })
+    } catch (error) {}
+  }
+  arm()
+  return {
+    invalidate: function () {
+      try { if (pending && pending.cancel) pending.cancel() } catch (error) {}
+      pending = null
+    }
   }
 }
 
@@ -405,7 +702,7 @@ function makeManualTable(x, y, width, height) {
 
 // 说明在上，表格滚动区域在下。
 function makeTableChrome(x, y, width, height) {
-  var statusHeight = 44
+  var statusHeight = 58
   var tableHeight = height - statusHeight - 4
   var view = NSView.alloc().initWithFrame(NSMakeRect(x, y, width, height))
   var status = makeStatusLabel(NSMakeRect(0, tableHeight + 4, width, statusHeight))
@@ -533,19 +830,25 @@ function makeHelp(text, frame) {
 // 算出当前要展示的匹配。message 有值时只显示说明。
 function matchPlan(document, form) {
   if (!form.pattern) return { message: '输入正则后，表格会列出原名和替换后的名称。' }
+  // 状态里带上正在输入的正则，括号等符号一变，说明文字就会变。
+  var shown = '正则 ' + clip(form.pattern, 42)
   var regex
   try {
     regex = compileRegex(form.pattern, form.ignoreCase)
   } catch (error) {
     var reason = error && error.message ? String(error.message) : String(error)
-    return { message: '正则无效\n\n' + reason }
+    return { message: shown + '\n正则无效\n' + reason }
   }
-  var roots = rootsFor(document)
+  var roots = rootsFor(document, form)
   var targets = collectTargets(roots, form.includeChildren)
   var changes = planRenames(targets, regex, form.replacement)
-  var header = describeScope(form.includeChildren, roots.length, targets.length)
-  if (!changes.length) return { message: header + '\n\n没有图层名称匹配该正则。' }
-  return { header: header + '\n将修改 ' + changes.length + ' 个', changes: changes }
+  var header = describeScope(form, roots.length, targets.length)
+  if (!changes.length) return { message: shown + '\n' + header + '\n没有图层名称匹配该正则。' }
+  var changed = editsOnly(changes).length
+  var summary = shown + '\n' + header + '\n匹配 ' + changes.length + ' 个'
+  if (changed === 0) summary += '，替换后名称不变'
+  else summary += '，将修改 ' + changed + ' 个'
+  return { header: summary, changes: changes }
 }
 
 // 按当前表单刷新右侧表格。
@@ -601,6 +904,15 @@ function makeField(text, frame) {
   return field
 }
 
+// 面板底部的替换和取消。
+function makePushButton(title, frame) {
+  var button = NSButton.alloc().initWithFrame(frame)
+  button.setTitle(title)
+  button.setBezelStyle(1)
+  button.setFont(NSFont.systemFontOfSize(13))
+  return button
+}
+
 // 开关按钮。checked 为真时初始勾选。
 function makeCheckbox(title, frame, checked) {
   var button = NSButton.alloc().initWithFrame(frame)
@@ -637,23 +949,45 @@ function readInt(value) {
   return number
 }
 
-// 说明这次会从选区开始，还是从当前页面的顶层开始。
+// 说明选区和页面范围怎么配合。选中图层只在「本页」时作为起点。
 function selectionHint(document) {
   var selected = document.selectedLayers
   var count = selected ? readInt(selected.length) : 0
   if (count > 0) {
-    return '当前选中 ' + count + ' 个图层。同时选中父子图层时，只从最外层开始。'
+    return '当前选中 ' + count + ' 个图层。「本页」从这些图层开始，整个文档或指定页面则按页面扫描。'
   }
-  return '未选中图层，将从当前页面的顶层图层开始。'
+  return '页面可选本页、整个文档，或下面列出的某一个页面。'
 }
 
-// 有选中时，根图层是选区里最外层的那些；否则是当前页面的顶层图层。
-function rootsFor(document) {
-  var selected = document.selectedLayers
-  var selectedCount = selected ? readInt(selected.length) : 0
-  if (selectedCount > 0) return outermost(selected.layers)
-  var page = document.selectedPage
-  return toArray(page && page.layers)
+// 本页沿用选区；整个文档和指定页面从对应页面的顶层图层开始。
+function rootsFor(document, form) {
+  if (!form || (form.pageScope !== 'document' && form.pageScope !== 'page')) {
+    var selected = document.selectedLayers
+    var selectedCount = selected ? readInt(selected.length) : 0
+    if (selectedCount > 0) return outermost(selected.layers)
+    var page = document.selectedPage
+    return toArray(page && page.layers)
+  }
+  var pages = pagesInScope(document, form)
+  var roots = []
+  var index
+  for (index = 0; index < pages.length; index++) {
+    var layers = toArray(pages[index] && pages[index].layers)
+    var layerIndex
+    for (layerIndex = 0; layerIndex < layers.length; layerIndex++) roots.push(layers[layerIndex])
+  }
+  return roots
+}
+
+// 整个文档返回全部页面，指定页面只返回那一页。
+function pagesInScope(document, form) {
+  var pages = toArray(document.pages)
+  if (form.pageScope === 'document') return pages
+  var index
+  for (index = 0; index < pages.length; index++) {
+    if (pages[index] && String(pages[index].id) === String(form.pageId)) return [pages[index]]
+  }
+  return []
 }
 
 // 父子都被选中时，子图层不算根图层。
@@ -733,7 +1067,7 @@ function toArray(collection) {
   return list
 }
 
-// 只算出名称差异，先不写回文档。全局正则会复用，所以每次重置 lastIndex。
+// 列出正则命中的图层。名称没变也留下，否则 (.*) 配 $1 时表格会一直是空的。
 function planRenames(layers, regex, replacement) {
   var changes = []
   var index
@@ -742,13 +1076,26 @@ function planRenames(layers, regex, replacement) {
     if (!layer) continue
     var current = layerName(layer)
     regex.lastIndex = 0
-    var next = current.replace(regex, replacement)
+    var matched = false
+    try { matched = regex.test(current) } catch (error) { matched = false }
     regex.lastIndex = 0
-    if (next !== current) {
-      changes.push({ layer: layer, from: current, to: next })
-    }
+    if (!matched) continue
+    var next = current
+    try { next = current.replace(regex, replacement) } catch (error) { next = current }
+    regex.lastIndex = 0
+    changes.push({ layer: layer, from: current, to: next })
   }
   return changes
+}
+
+// 真正要写回文档的那些：替换结果和原名不同。
+function editsOnly(changes) {
+  var edits = []
+  var index
+  for (index = 0; index < changes.length; index++) {
+    if (changes[index].from !== changes[index].to) edits.push(changes[index])
+  }
+  return edits
 }
 
 // 图层名统一成字符串。接口一般已经是字符串。
@@ -765,9 +1112,12 @@ function compileRegex(pattern, ignoreCase) {
 }
 
 // 预览和提示里用的范围说明。
-function describeScope(includeChildren, rootCount, targetCount) {
-  var mode = includeChildren ? '包含子图层' : '仅根图层'
-  return mode + '：根图层 ' + rootCount + ' 个，扫描 ' + targetCount + ' 个'
+function describeScope(form, rootCount, targetCount) {
+  var where = '本页'
+  if (form.pageScope === 'document') where = '整个文档'
+  else if (form.pageScope === 'page') where = form.pageName ? ('页面「' + form.pageName + '」') : '选定页面'
+  var mode = form.includeChildren ? '包含子图层' : '仅根图层'
+  return where + '，' + mode + '：根图层 ' + rootCount + ' 个，扫描 ' + targetCount + ' 个'
 }
 
 // 列表里把换行收成一行，并截断过长的名字。

@@ -5,11 +5,11 @@
   "version": "1.0.0",
   "identifier": "cn.kylebing.sketch.batch-rename-layers",
   "compatibleVersion": 53,
-  "bundleVersion": 1,
+  "bundleVersion": 3,
   "commands": [
     {
       "name": "批量重命名图层…",
-      "identifier": "batch-rename-layers",
+      "identifier": "batch-rename-layers-live",
       "shortcut": "ctrl opt r",
       "script": "rename.js",
       "handler": "onRun"
@@ -18,7 +18,7 @@
   "menu": {
     "title": "批量重命名图层",
     "items": [
-      "batch-rename-layers"
+      "batch-rename-layers-live"
     ]
   },
   "disableCocoaScriptPreprocessor": true
